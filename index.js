@@ -206,4 +206,175 @@ client.on("roleDelete", async (role) => {
 
 client.on("roleUpdate", async (oldRole, newRole) => {
   const guild = newRole.guild;
-  const previousName = roleCache.get(oldRole.
+  const previousName = roleCache.get(oldRole.id)?.name || oldRole.name;
+  let restoredName = newRole.name;
+
+  if (oldRole.name !== newRole.name) {
+    const executorId = await getRecentAuditExecutor(guild, AuditLogEvent.RoleUpdate, newRole.id);
+    const acted = await stripRoles(guild, executorId, "تم تغيير اسم رتبة بدون إذن - حماية السيرفر");
+
+    if (acted) {
+      await newRole.setName(previousName, "إرجاع اسم الرتبة السابق تلقائيا").catch(() => {});
+      restoredName = previousName;
+      await sendLog(guild, `تم سحب رتب <@${executorId}> وإرجاع اسم الرتبة إلى (${previousName}).`);
+    }
+  }
+
+  roleCache.set(newRole.id, {
+    name: restoredName,
+    color: newRole.color,
+    permissions: newRole.permissions.bitfield,
+    hoist: newRole.hoist,
+    mentionable: newRole.mentionable,
+    position: newRole.position,
+  });
+});
+
+client.on("channelCreate", async (channel) => {
+  if (!channel.guild) return;
+  const guild = channel.guild;
+  const executorId = await getRecentAuditExecutor(guild, AuditLogEvent.ChannelCreate, channel.id);
+
+  if (executorId === client.user.id) {
+    botCreatedChannels.add(channel.id);
+    channelCache.set(channel.id, extractChannelData(channel));
+    return;
+  }
+
+  const acted = await stripRoles(guild, executorId, "تم إنشاء روم بدون إذن - حماية السيرفر");
+  if (acted) {
+    await channel.delete("حذف روم تم إنشاؤه أثناء مخالفة الحماية").catch(() => {});
+    await sendLog(guild, `تم سحب رتب <@${executorId}> وحذف الروم (${channel.name}) بسبب إنشاء روم.`);
+  } else {
+    channelCache.set(channel.id, extractChannelData(channel));
+  }
+});
+
+client.on("channelDelete", async (channel) => {
+  if (!channel.guild) return;
+  const guild = channel.guild;
+  const saved = channelCache.get(channel.id) || extractChannelData(channel);
+  channelCache.delete(channel.id);
+  const wasBotChannel = botCreatedChannels.has(channel.id);
+  botCreatedChannels.delete(channel.id);
+
+  const executorId = await getRecentAuditExecutor(guild, AuditLogEvent.ChannelDelete, channel.id);
+  const acted = await stripRoles(guild, executorId, "تم حذف روم بدون إذن - حماية السيرفر");
+
+  if (acted && saved) {
+    const createOptions = {
+      name: saved.name,
+      type: saved.type,
+      topic: saved.topic || undefined,
+      nsfw: saved.nsfw,
+      parent: saved.parentId || undefined,
+      rateLimitPerUser: saved.rateLimitPerUser,
+      permissionOverwrites: saved.overwrites,
+      reason: "استرجاع روم محذوف تلقائيا بواسطة نظام الحماية",
+    };
+
+    if (saved.type === ChannelType.GuildVoice || saved.type === ChannelType.GuildStageVoice) {
+      if (saved.bitrate) createOptions.bitrate = saved.bitrate;
+      if (saved.userLimit) createOptions.userLimit = saved.userLimit;
+    }
+
+    const restored = await guild.channels.create(createOptions).catch(() => null);
+    if (restored) {
+      channelCache.set(restored.id, extractChannelData(restored));
+      if (wasBotChannel) botCreatedChannels.add(restored.id);
+    }
+
+    await sendLog(guild, `تم سحب رتب <@${executorId}> واسترجاع الروم المحذوف (${saved.name}).`);
+  }
+});
+
+client.on("channelUpdate", async (oldChannel, newChannel) => {
+  if (!newChannel.guild) return;
+  const guild = newChannel.guild;
+  const saved = channelCache.get(oldChannel.id);
+  const previousName = saved?.name || oldChannel.name;
+  let finalName = newChannel.name;
+
+  if (oldChannel.name !== newChannel.name) {
+    const executorId = await getRecentAuditExecutor(guild, AuditLogEvent.ChannelUpdate, newChannel.id);
+    const acted = await stripRoles(guild, executorId, "تم تغيير اسم روم بدون إذن - حماية السيرفر");
+
+    if (acted) {
+      await newChannel.setName(previousName, "إرجاع اسم الروم السابق تلقائيا").catch(() => {});
+      finalName = previousName;
+      await sendLog(guild, `تم سحب رتب <@${executorId}> وإرجاع اسم الروم إلى (${previousName}).`);
+    }
+  }
+
+  channelCache.set(newChannel.id, {
+    ...extractChannelData(newChannel),
+    name: finalName,
+  });
+});
+
+client.on("webhooksUpdate", async (channel) => {
+  if (!channel.guild) return;
+  const guild = channel.guild;
+
+  const oldMap = webhookCache.get(channel.id) || new Map();
+  const currentWebhooks = await guild.fetchWebhooks().catch(() => null);
+  if (!currentWebhooks) return;
+
+  const channelCurrentWebhooks = currentWebhooks.filter((wh) => wh.channelId === channel.id);
+  const newMap = new Map();
+
+  channelCurrentWebhooks.forEach((wh) => {
+    newMap.set(wh.id, {
+      name: wh.name,
+      avatarURL: wh.avatarURL(),
+    });
+  });
+
+  for (const [whId, wh] of channelCurrentWebhooks) {
+    if (!oldMap.has(whId)) {
+      const executorId = await getRecentAuditExecutor(guild, AuditLogEvent.WebhookCreate, wh.id);
+      if (executorId === client.user.id) continue;
+
+      const acted = await stripRoles(guild, executorId, "تم إنشاء ويب هوك بدون إذن - حماية السيرفر");
+      if (acted) {
+        await wh.delete("حذف ويب هوك تم إنشاؤه أثناء مخالفة الحماية").catch(() => {});
+        newMap.delete(whId);
+        await sendLog(guild, `تم سحب رتب <@${executorId}> وحذف الويب هوك (${wh.name}) في روم ${channel.name}.`);
+      }
+    }
+  }
+
+  for (const [oldId, oldData] of oldMap) {
+    if (!newMap.has(oldId)) {
+      const executorId = await getRecentAuditExecutor(guild, AuditLogEvent.WebhookDelete, oldId);
+      if (executorId === client.user.id) continue;
+
+      const acted = await stripRoles(guild, executorId, "تم حذف ويب هوك بدون إذن - حماية السيرفر");
+      if (acted) {
+        const recreated = await channel
+          .createWebhook({
+            name: oldData.name,
+            avatar: oldData.avatarURL || undefined,
+            reason: "إعادة إنشاء ويب هوك محذوف تلقائيا بواسطة نظام الحماية",
+          })
+          .catch(() => null);
+
+        if (recreated) {
+          newMap.set(recreated.id, {
+            name: recreated.name,
+            avatarURL: recreated.avatarURL(),
+          });
+        }
+
+        await sendLog(
+          guild,
+          `تم سحب رتب <@${executorId}> وإعادة إنشاء الويب هوك (${oldData.name}) في روم ${channel.name}.`
+        );
+      }
+    }
+  }
+
+  webhookCache.set(channel.id, newMap);
+});
+
+client.login(CONFIG.TOKEN);
