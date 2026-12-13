@@ -11,14 +11,17 @@ const {
   Partials,
   AuditLogEvent,
   ChannelType,
+  PermissionsBitField,
 } = require("discord.js");
 
+if (!process.env.BOT_TOKEN) {
+  console.error("BOT_TOKEN is missing in .env");
+  process.exit(1);
+}
+
 const CONFIG = {
-  TOKEN: process.env.BOT_TOKEN || "PUT_YOUR_BOT_TOKEN_HERE",
-  LOG_CHANNEL_ID: process.env.LOG_CHANNEL_ID || "",
-  WHITELIST_USERS: process.env.WHITELIST_USERS
-    ? process.env.WHITELIST_USERS.split(",").map((id) => id.trim()).filter(Boolean)
-    : [],
+  TOKEN: process.env.BOT_TOKEN,
+  PREFIX: "!",
 };
 
 const client = new Client({
@@ -27,14 +30,21 @@ const client = new Client({
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildModeration,
     GatewayIntentBits.GuildWebhooks,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
   ],
-  partials: [Partials.GuildMember, Partials.Channel, Partials.Role],
+  partials: [Partials.GuildMember, Partials.Channel, Partials.Role, Partials.Message],
 });
+
+let protectionEnabled = true;
+const guildLogChannels = new Map();
+const whitelistSet = new Set();
 
 const roleCache = new Map();
 const channelCache = new Map();
 const botCreatedChannels = new Set();
 const webhookCache = new Map();
+const guildCache = new Map();
 
 function extractChannelData(channel) {
   const overwrites = channel.permissionOverwrites?.cache
@@ -60,6 +70,11 @@ function extractChannelData(channel) {
 }
 
 function cacheGuildData(guild) {
+  guildCache.set(guild.id, {
+    name: guild.name,
+    iconURL: guild.iconURL({ extension: "png", size: 1024 }) || null,
+  });
+
   guild.roles.cache.forEach((role) => {
     if (role.id !== guild.id) {
       roleCache.set(role.id, {
@@ -78,51 +93,69 @@ function cacheGuildData(guild) {
   });
 }
 
+async function getBotMember(guild) {
+  return guild.members.me || (await guild.members.fetchMe().catch(() => null));
+}
+
+async function isAboveBot(guild, member) {
+  if (!member || !guild) return false;
+  if (member.id === guild.ownerId) return true;
+
+  const botMember = await getBotMember(guild);
+  if (!botMember) return false;
+
+  return member.roles.highest.position > botMember.roles.highest.position;
+}
+
 async function sendLog(guild, message) {
-  if (!CONFIG.LOG_CHANNEL_ID) return;
-  const logChannel = guild.channels.cache.get(CONFIG.LOG_CHANNEL_ID);
+  const logChannelId = guildLogChannels.get(guild.id);
+  if (!logChannelId) return;
+
+  const logChannel = guild.channels.cache.get(logChannelId);
   if (!logChannel || !logChannel.isTextBased()) return;
+
   try {
     await logChannel.send(message);
   } catch (_) {}
 }
 
-async function shouldIgnoreExecutor(guild, executorId) {
-  if (!executorId) return true;
-  if (executorId === client.user.id) return true;
-  if (executorId === guild.ownerId) return true;
-  if (CONFIG.WHITELIST_USERS.includes(executorId)) return true;
+async function shouldIgnoreTargetOrExecutor(guild, userId) {
+  if (!protectionEnabled) return true;
+  if (!userId) return true;
+  if (userId === client.user.id) return true;
+  if (userId === guild.ownerId) return true;
+  if (whitelistSet.has(userId)) return true;
 
-  const botMember = guild.members.me || (await guild.members.fetchMe().catch(() => null));
+  const botMember = await getBotMember(guild);
   if (!botMember) return true;
 
-  const executorMember = await guild.members.fetch(executorId).catch(() => null);
-  if (!executorMember) return true;
+  const member = await guild.members.fetch(userId).catch(() => null);
+  if (!member) return true;
 
-  if (executorMember.roles.highest.position >= botMember.roles.highest.position) {
+  if (member.roles.highest.position >= botMember.roles.highest.position) {
     return true;
   }
 
   return false;
 }
 
-async function stripRoles(guild, executorId, reason) {
-  if (await shouldIgnoreExecutor(guild, executorId)) return false;
+async function stripMemberRolesById(guild, userId, reason) {
+  if (await shouldIgnoreTargetOrExecutor(guild, userId)) return false;
 
-  const botMember = guild.members.me || (await guild.members.fetchMe().catch(() => null));
-  const executorMember = await guild.members.fetch(executorId).catch(() => null);
-  if (!botMember || !executorMember) return false;
+  const botMember = await getBotMember(guild);
+  const member = await guild.members.fetch(userId).catch(() => null);
+  if (!botMember || !member) return false;
 
-  if (executorMember.roles.highest.position >= botMember.roles.highest.position) {
+  if (member.roles.highest.position >= botMember.roles.highest.position) {
     return false;
   }
 
-  const removableRoles = executorMember.roles.cache.filter(
+  const removableRoles = member.roles.cache.filter(
     (role) => role.id !== guild.id && role.editable && role.position < botMember.roles.highest.position
   );
 
   if (removableRoles.size > 0) {
-    await executorMember.roles.remove(removableRoles, reason).catch(() => {});
+    await member.roles.remove(removableRoles, reason).catch(() => {});
   }
 
   return true;
@@ -162,10 +195,264 @@ client.once("ready", async () => {
   }
 });
 
+client.on("messageCreate", async (message) => {
+  if (!message.guild || message.author.bot) return;
+  if (!message.content.startsWith(CONFIG.PREFIX)) return;
+
+  const args = message.content.slice(CONFIG.PREFIX.length).trim().split(/\s+/);
+  const command = (args.shift() || "").toLowerCase();
+
+  const adminCommands = ["sec", "logprv", "whitelist", "showwhite", "revomewhitelist"];
+  if (!adminCommands.includes(command)) return;
+
+  const member =
+    message.member || (await message.guild.members.fetch(message.author.id).catch(() => null));
+  const allowed = await isAboveBot(message.guild, member);
+  if (!allowed) return;
+
+  if (command === "sec") {
+    const stateArg = (args[0] || "").toLowerCase();
+    if (stateArg === "on" || stateArg === "open" || stateArg === "1") {
+      protectionEnabled = true;
+    } else if (stateArg === "off" || stateArg === "close" || stateArg === "0") {
+      protectionEnabled = false;
+    } else {
+      protectionEnabled = !protectionEnabled;
+    }
+
+    await message
+      .reply(protectionEnabled ? "تم تفعيل نظام الحماية بنجاح." : "تم إيقاف نظام الحماية مؤقتا.")
+      .catch(() => {});
+    await sendLog(
+      message.guild,
+      `تم ${protectionEnabled ? "تشغيل" : "إيقاف"} الحماية بواسطة <@${message.author.id}>.`
+    );
+    return;
+  }
+
+  if (command === "logprv") {
+    const guild = message.guild;
+    const botMember = await getBotMember(guild);
+
+    const overwrites = [
+      {
+        id: guild.id,
+        deny: [PermissionsBitField.Flags.ViewChannel],
+      },
+    ];
+
+    if (botMember) {
+      overwrites.push({
+        id: botMember.id,
+        allow: [
+          PermissionsBitField.Flags.ViewChannel,
+          PermissionsBitField.Flags.SendMessages,
+          PermissionsBitField.Flags.ReadMessageHistory,
+        ],
+      });
+    }
+
+    guild.members.cache.forEach((m) => {
+      if (
+        m.id === guild.ownerId ||
+        (botMember && m.roles.highest.position > botMember.roles.highest.position)
+      ) {
+        overwrites.push({
+          id: m.id,
+          allow: [
+            PermissionsBitField.Flags.ViewChannel,
+            PermissionsBitField.Flags.ReadMessageHistory,
+          ],
+        });
+      }
+    });
+
+    const logChannel = await guild.channels
+      .create({
+        name: "protection-log",
+        type: ChannelType.GuildText,
+        permissionOverwrites: overwrites,
+        reason: "إنشاء روم لوق الحماية الخاص عبر أمر !logprv",
+      })
+      .catch(() => null);
+
+    if (!logChannel) {
+      await message
+        .reply("تعذر إنشاء روم اللوق، تأكد من صلاحية Manage Channels للبوت.")
+        .catch(() => {});
+      return;
+    }
+
+    botCreatedChannels.add(logChannel.id);
+    channelCache.set(logChannel.id, extractChannelData(logChannel));
+    guildLogChannels.set(guild.id, logChannel.id);
+
+    await message
+      .reply(`تم إنشاء روم اللوق الخاص <#${logChannel.id}> وتعيينه لسجل الحماية.`)
+      .catch(() => {});
+    await logChannel.send(`تم تفعيل روم اللوق الخاص بواسطة <@${message.author.id}>.`);
+    return;
+  }
+
+  if (command === "whitelist") {
+    const rawTarget = args[0] || "";
+    const targetId = rawTarget.replace(/[<@!>]/g, "").trim();
+
+    if (!/^\d{15,21}$/.test(targetId)) {
+      await message
+        .reply("يرجى كتابة آيدي صحيح بعد الأمر مثل: !whitelist 123456789012345678")
+        .catch(() => {});
+      return;
+    }
+
+    whitelistSet.add(targetId);
+    await message.reply(`تمت إضافة <@${targetId}> (${targetId}) إلى الوايت لست.`).catch(() => {});
+    await sendLog(
+      message.guild,
+      `تمت إضافة (${targetId}) إلى الوايت لست بواسطة <@${message.author.id}>.`
+    );
+    return;
+  }
+
+  if (command === "showwhite") {
+    const list = Array.from(whitelistSet);
+    if (list.length === 0) {
+      await message.reply("قائمة الوايت لست فارغة حاليا.").catch(() => {});
+      return;
+    }
+
+    const formatted = list.map((id, index) => `${index + 1}. <@${id}> (${id})`).join("\n");
+    await message.reply(`قائمة الوايت لست:\n${formatted}`).catch(() => {});
+    return;
+  }
+
+  if (command === "revomewhitelist") {
+    const rawTarget = args[0] || "";
+    const targetId = rawTarget.replace(/[<@!>]/g, "").trim();
+
+    if (!/^\d{15,21}$/.test(targetId)) {
+      await message
+        .reply("يرجى كتابة آيدي صحيح بعد الأمر مثل: !revomewhitelist 123456789012345678")
+        .catch(() => {});
+      return;
+    }
+
+    if (!whitelistSet.has(targetId)) {
+      await message.reply(`الآيدي (${targetId}) غير موجود في الوايت لست.`).catch(() => {});
+      return;
+    }
+
+    whitelistSet.delete(targetId);
+    await message.reply(`تمت إزالة <@${targetId}> (${targetId}) من الوايت لست.`).catch(() => {});
+    await sendLog(
+      message.guild,
+      `تمت إزالة (${targetId}) من الوايت لست بواسطة <@${message.author.id}>.`
+    );
+  }
+});
+
+client.on("guildMemberUpdate", async (oldMember, newMember) => {
+  if (!protectionEnabled) return;
+
+  const guild = newMember.guild;
+  const addedRoles = newMember.roles.cache.filter((role) => !oldMember.roles.cache.has(role.id));
+  const addedAdminRole = addedRoles.find((role) =>
+    role.permissions.has(PermissionsBitField.Flags.Administrator)
+  );
+
+  if (!addedAdminRole) return;
+
+  const executorId = await getRecentAuditExecutor(guild, AuditLogEvent.MemberRoleUpdate, newMember.id);
+  const strippedReceiver = await stripMemberRolesById(
+    guild,
+    newMember.id,
+    "تم إعطاؤه رتبة Administrator بدون إذن - حماية السيرفر"
+  );
+  const strippedExecutor = await stripMemberRolesById(
+    guild,
+    executorId,
+    "أعطى رتبة Administrator لعضو بدون إذن - حماية السيرفر"
+  );
+
+  if (strippedReceiver || strippedExecutor) {
+    await sendLog(
+      guild,
+      `رصد إعطاء رتبة Administrator (${addedAdminRole.name}) للعضو <@${newMember.id}> بواسطة <@${executorId || "غير معروف"}> وتم سحب الرتب.`
+    );
+  }
+});
+
+client.on("guildUpdate", async (oldGuild, newGuild) => {
+  if (!protectionEnabled) return;
+
+  const saved = guildCache.get(newGuild.id) || {
+    name: oldGuild.name,
+    iconURL: oldGuild.iconURL({ extension: "png", size: 1024 }) || null,
+  };
+
+  let finalName = newGuild.name;
+  let finalIcon = newGuild.iconURL({ extension: "png", size: 1024 }) || null;
+
+  if (oldGuild.name !== newGuild.name) {
+    const executorId = await getRecentAuditExecutor(newGuild, AuditLogEvent.GuildUpdate, newGuild.id);
+    const acted = await stripMemberRolesById(
+      newGuild,
+      executorId,
+      "تم تغيير اسم السيرفر بدون إذن - حماية السيرفر"
+    );
+
+    if (acted) {
+      await newGuild.setName(saved.name, "إرجاع اسم السيرفر السابق تلقائيا").catch(() => {});
+      finalName = saved.name;
+      await sendLog(newGuild, `تم سحب رتب <@${executorId}> وإرجاع اسم السيرفر إلى (${saved.name}).`);
+    }
+  }
+
+  if (oldGuild.icon !== newGuild.icon) {
+    const executorId = await getRecentAuditExecutor(newGuild, AuditLogEvent.GuildUpdate, newGuild.id);
+    const acted = await stripMemberRolesById(
+      newGuild,
+      executorId,
+      "تم تغيير صورة السيرفر بدون إذن - حماية السيرفر"
+    );
+
+    if (acted && saved.iconURL) {
+      await newGuild.setIcon(saved.iconURL, "إرجاع صورة السيرفر السابقة تلقائيا").catch(() => {});
+      finalIcon = saved.iconURL;
+      await sendLog(newGuild, `تم سحب رتب <@${executorId}> وإرجاع صورة السيرفر السابقة.`);
+    }
+  }
+
+  guildCache.set(newGuild.id, {
+    name: finalName,
+    iconURL: finalIcon,
+  });
+});
+
+client.on("guildMemberAdd", async (member) => {
+  if (!protectionEnabled) return;
+  if (!member.user.bot) return;
+  if (member.id === client.user.id) return;
+
+  const guild = member.guild;
+  const executorId = await getRecentAuditExecutor(guild, AuditLogEvent.BotAdd, member.id);
+  const acted = await stripMemberRolesById(guild, executorId, "تم إدخال بوت بدون إذن - حماية السيرفر");
+
+  if (acted) {
+    await member.kick("طرد بوت تم إضافته بدون إذن - حماية السيرفر").catch(() => {});
+    await sendLog(
+      guild,
+      `تم سحب رتب <@${executorId}> وطرد البوت (${member.user.tag}) بسبب إدخاله للسيرفر.`
+    );
+  }
+});
+
 client.on("roleCreate", async (role) => {
+  if (!protectionEnabled) return;
+
   const guild = role.guild;
   const executorId = await getRecentAuditExecutor(guild, AuditLogEvent.RoleCreate, role.id);
-  const acted = await stripRoles(guild, executorId, "تم إنشاء رتبة بدون إذن - حماية السيرفر");
+  const acted = await stripMemberRolesById(guild, executorId, "تم إنشاء رتبة بدون إذن - حماية السيرفر");
 
   if (acted) {
     await role.delete("حذف رتبة تم إنشاؤها أثناء مخالفة الحماية").catch(() => {});
@@ -178,8 +465,10 @@ client.on("roleDelete", async (role) => {
   const saved = roleCache.get(role.id);
   roleCache.delete(role.id);
 
+  if (!protectionEnabled) return;
+
   const executorId = await getRecentAuditExecutor(guild, AuditLogEvent.RoleDelete, role.id);
-  const acted = await stripRoles(guild, executorId, "تم حذف رتبة بدون إذن - حماية السيرفر");
+  const acted = await stripMemberRolesById(guild, executorId, "تم حذف رتبة بدون إذن - حماية السيرفر");
 
   if (acted && saved) {
     const restored = await guild.roles
@@ -209,14 +498,44 @@ client.on("roleUpdate", async (oldRole, newRole) => {
   const previousName = roleCache.get(oldRole.id)?.name || oldRole.name;
   let restoredName = newRole.name;
 
-  if (oldRole.name !== newRole.name) {
-    const executorId = await getRecentAuditExecutor(guild, AuditLogEvent.RoleUpdate, newRole.id);
-    const acted = await stripRoles(guild, executorId, "تم تغيير اسم رتبة بدون إذن - حماية السيرفر");
+  if (protectionEnabled) {
+    const addedAdminPerm =
+      !oldRole.permissions.has(PermissionsBitField.Flags.Administrator) &&
+      newRole.permissions.has(PermissionsBitField.Flags.Administrator);
 
-    if (acted) {
-      await newRole.setName(previousName, "إرجاع اسم الرتبة السابق تلقائيا").catch(() => {});
-      restoredName = previousName;
-      await sendLog(guild, `تم سحب رتب <@${executorId}> وإرجاع اسم الرتبة إلى (${previousName}).`);
+    if (addedAdminPerm) {
+      const executorId = await getRecentAuditExecutor(guild, AuditLogEvent.RoleUpdate, newRole.id);
+      const acted = await stripMemberRolesById(
+        guild,
+        executorId,
+        "تم إضافة صلاحية Administrator لرتبة بدون إذن - حماية السيرفر"
+      );
+
+      if (acted && newRole.editable) {
+        const cleanedPerms = newRole.permissions.remove(PermissionsBitField.Flags.Administrator);
+        await newRole
+          .setPermissions(cleanedPerms, "إزالة صلاحية Administrator المضافة بدون إذن")
+          .catch(() => {});
+        await sendLog(
+          guild,
+          `تم سحب رتب <@${executorId}> وإزالة صلاحية Administrator من رتبة (${newRole.name}).`
+        );
+      }
+    }
+
+    if (oldRole.name !== newRole.name) {
+      const executorId = await getRecentAuditExecutor(guild, AuditLogEvent.RoleUpdate, newRole.id);
+      const acted = await stripMemberRolesById(
+        guild,
+        executorId,
+        "تم تغيير اسم رتبة بدون إذن - حماية السيرفر"
+      );
+
+      if (acted) {
+        await newRole.setName(previousName, "إرجاع اسم الرتبة السابق تلقائيا").catch(() => {});
+        restoredName = previousName;
+        await sendLog(guild, `تم سحب رتب <@${executorId}> وإرجاع اسم الرتبة إلى (${previousName}).`);
+      }
     }
   }
 
@@ -241,7 +560,12 @@ client.on("channelCreate", async (channel) => {
     return;
   }
 
-  const acted = await stripRoles(guild, executorId, "تم إنشاء روم بدون إذن - حماية السيرفر");
+  if (!protectionEnabled) {
+    channelCache.set(channel.id, extractChannelData(channel));
+    return;
+  }
+
+  const acted = await stripMemberRolesById(guild, executorId, "تم إنشاء روم بدون إذن - حماية السيرفر");
   if (acted) {
     await channel.delete("حذف روم تم إنشاؤه أثناء مخالفة الحماية").catch(() => {});
     await sendLog(guild, `تم سحب رتب <@${executorId}> وحذف الروم (${channel.name}) بسبب إنشاء روم.`);
@@ -258,8 +582,10 @@ client.on("channelDelete", async (channel) => {
   const wasBotChannel = botCreatedChannels.has(channel.id);
   botCreatedChannels.delete(channel.id);
 
+  if (!protectionEnabled) return;
+
   const executorId = await getRecentAuditExecutor(guild, AuditLogEvent.ChannelDelete, channel.id);
-  const acted = await stripRoles(guild, executorId, "تم حذف روم بدون إذن - حماية السيرفر");
+  const acted = await stripMemberRolesById(guild, executorId, "تم حذف روم بدون إذن - حماية السيرفر");
 
   if (acted && saved) {
     const createOptions = {
@@ -282,6 +608,9 @@ client.on("channelDelete", async (channel) => {
     if (restored) {
       channelCache.set(restored.id, extractChannelData(restored));
       if (wasBotChannel) botCreatedChannels.add(restored.id);
+      if (guildLogChannels.get(guild.id) === channel.id) {
+        guildLogChannels.set(guild.id, restored.id);
+      }
     }
 
     await sendLog(guild, `تم سحب رتب <@${executorId}> واسترجاع الروم المحذوف (${saved.name}).`);
@@ -295,9 +624,13 @@ client.on("channelUpdate", async (oldChannel, newChannel) => {
   const previousName = saved?.name || oldChannel.name;
   let finalName = newChannel.name;
 
-  if (oldChannel.name !== newChannel.name) {
+  if (protectionEnabled && oldChannel.name !== newChannel.name) {
     const executorId = await getRecentAuditExecutor(guild, AuditLogEvent.ChannelUpdate, newChannel.id);
-    const acted = await stripRoles(guild, executorId, "تم تغيير اسم روم بدون إذن - حماية السيرفر");
+    const acted = await stripMemberRolesById(
+      guild,
+      executorId,
+      "تم تغيير اسم روم بدون إذن - حماية السيرفر"
+    );
 
     if (acted) {
       await newChannel.setName(previousName, "إرجاع اسم الروم السابق تلقائيا").catch(() => {});
@@ -313,7 +646,7 @@ client.on("channelUpdate", async (oldChannel, newChannel) => {
 });
 
 client.on("webhooksUpdate", async (channel) => {
-  if (!channel.guild) return;
+  if (!channel.guild || !protectionEnabled) return;
   const guild = channel.guild;
 
   const oldMap = webhookCache.get(channel.id) || new Map();
@@ -335,7 +668,11 @@ client.on("webhooksUpdate", async (channel) => {
       const executorId = await getRecentAuditExecutor(guild, AuditLogEvent.WebhookCreate, wh.id);
       if (executorId === client.user.id) continue;
 
-      const acted = await stripRoles(guild, executorId, "تم إنشاء ويب هوك بدون إذن - حماية السيرفر");
+      const acted = await stripMemberRolesById(
+        guild,
+        executorId,
+        "تم إنشاء ويب هوك بدون إذن - حماية السيرفر"
+      );
       if (acted) {
         await wh.delete("حذف ويب هوك تم إنشاؤه أثناء مخالفة الحماية").catch(() => {});
         newMap.delete(whId);
@@ -349,7 +686,11 @@ client.on("webhooksUpdate", async (channel) => {
       const executorId = await getRecentAuditExecutor(guild, AuditLogEvent.WebhookDelete, oldId);
       if (executorId === client.user.id) continue;
 
-      const acted = await stripRoles(guild, executorId, "تم حذف ويب هوك بدون إذن - حماية السيرفر");
+      const acted = await stripMemberRolesById(
+        guild,
+        executorId,
+        "تم حذف ويب هوك بدون إذن - حماية السيرفر"
+      );
       if (acted) {
         const recreated = await channel
           .createWebhook({
